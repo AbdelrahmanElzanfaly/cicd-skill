@@ -278,6 +278,11 @@ class TemplateTests(unittest.TestCase):
             if needs and needs.group(1) not in ('setup',):
                 self.assertIn('!cancelled()', job, job.split(':')[0])
 
+    def test_readme_example_is_a_valid_configuration(self):
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        example = json.loads(re.search(r'```json\n(.*?)```', readme, re.S).group(1))
+        self.assertEqual(cicd.project_config.problems(example), [])
+
     def test_codex_finds_it_by_name(self):
         meta = (SKILL / 'agents' / 'openai.yaml').read_text(encoding='utf-8')
         self.assertIn('$add-cicd', meta)

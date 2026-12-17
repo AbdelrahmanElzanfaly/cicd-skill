@@ -19,6 +19,143 @@ Keys never pass through the chat: the skill adds `scripts/setup_secrets.sh` to
 the project, which asks for them in your own terminal and puts them in the
 repository's GitHub secrets. Publishing never releases to the public stores.
 
+## How it works
+
+The skill is a set of instructions for the agent plus scripts that do the exact
+work, so the result is the same whoever runs it. A session goes through five
+steps, and stops for your answer between them:
+
+1. **Look.** `scripts/cicd.py detect` reads the project without changing it:
+   the stack, the app's name and identifiers, Flutter and Java versions, native
+   flavors, packages inside the repository, private packages, files git ignores
+   that the build needs (such as `.env`), workflows already there, and anything
+   that blocks publishing. For a Flutter app it also drafts the configuration.
+2. **Ask.** One message: what it found, for you to correct; what it needs you to
+   tell it (which flavors and branches, which platforms, the TestFlight group,
+   the Google Play track); and what you will set yourself later (the keys, the
+   steps on the stores' websites).
+3. **Add.** It writes your answers into `.github/cicd.json`, shows what would
+   change (`install --dry-run`), and on your word copies the files. A file of
+   yours with the same name is never overwritten without your agreement.
+4. **Check.** It validates the configuration, runs the same analysis and tests
+   the runners will run, lints the workflows, and with Android builds a bundle
+   signed by a throwaway key to prove the signing works.
+5. **Hand over.** `scripts/cicd.py needs` lists the keys still missing, the
+   steps on the websites and the one command to run in your terminal.
+
+It never commits, pushes, starts a run or changes a website unless you say so,
+and it never asks for a key in the chat.
+
+### What a Flutter project gets
+
+| File | What it does |
+|---|---|
+| `.github/workflows/checks.yml` | Analyzes and tests every pull request. Needs no keys |
+| `.github/workflows/publish.yml` | Tests a flavor, builds it and sends it to TestFlight and Google Play's testing track |
+| `.github/actions/setup-app/action.yml` | Installs Flutter, restores ignored files, fetches private packages |
+| `.github/cicd.json` | The project's name, identifiers, flavors and options. The only file that differs between projects |
+| `scripts/publish.sh` | Starts a publish run for a flavor |
+| `scripts/setup_secrets.sh` | Asks for the keys in your terminal and stores them as GitHub secrets |
+| `scripts/ci/*` | Analysis and tests, the security audit, signer check, tags, release notes |
+| `ios/fastlane/*`, `android/fastlane/*` | The upload lanes |
+| `android/app/release-signing.gradle` | Signs release builds with the upload key |
+| `docs/publishing.md` | The project's own guide to all of the above |
+
+An example `.github/cicd.json`, for one app with a `dev` flavor published from
+`dev` to both stores:
+
+```json
+{
+  "app_name": "My App",
+  "flutter_version": "3.50.2",
+  "java_version": "21",
+  "analyze_args": "",
+  "prepare": [],
+  "packages": [],
+  "secret_files": [".env"],
+  "obfuscate": true,
+  "audit": null,
+  "flavors": {
+    "dev": {
+      "source": "origin/dev",
+      "native_flavor": null,
+      "build_args": ["--dart-define=FLAVOR=dev"],
+      "ios": {"bundle_id": "com.example.myapp", "testflight_group": "Internal", "app_store_id": null},
+      "android": {"application_id": "com.example.myapp", "track": "internal", "console_url": null}
+    }
+  }
+}
+```
+
+Every key is explained in the project's `docs/publishing.md`. You can edit the
+file by hand later; `python3 scripts/ci/config.py check` says whether it is right.
+
+## Using it
+
+### First time in a project
+
+Open a new session in the project's folder and run the skill. Details are
+optional; anything you leave out, it asks:
+
+```text
+/add-cicd
+/add-cicd Flutter app, flavors dev and prod from the dev and main branches, iOS and Android
+/add-cicd checks only for now
+/add-cicd Node API, deploy to the staging server on every merge to dev
+```
+
+In Codex, write `$add-cicd` the same way. Answer its questions, let it add the
+files, then review and commit them yourself or ask it to.
+
+### Set the keys, once per project
+
+In your own terminal, in the project, signed in with `gh` to an account that
+administers the repository:
+
+```sh
+./scripts/setup_secrets.sh            # every part the project needs
+./scripts/setup_secrets.sh android    # or one part: ios, android, play, files, packages, mail
+```
+
+It asks for each file and password with the input hidden, makes an Android
+upload key if the app has none (kept in `~/app-keys/<application id>/`: back it
+up), and stores everything as GitHub secrets. Running it again changes only what
+you answer. The steps on App Store Connect and Google Play Console are listed by
+the skill at the end, and in `docs/publishing.md`.
+
+### Publish a build for testers
+
+The workflows must be on the repository first (committed and pushed). Then:
+
+```sh
+./scripts/publish.sh dev           # the flavor's source branch
+./scripts/publish.sh dev my-branch # or any branch, tag or commit
+```
+
+This moves the branch `publish/dev` to that commit, and the run starts: tests,
+then iOS and Android side by side, each with the next build number from the
+store, notes made of the commits since the last build, a tag, a GitHub
+pre-release and, if set, an e-mail. Follow it on the repository's Actions tab.
+A platform whose keys are missing is skipped with a warning.
+
+### Pull requests
+
+Nothing to do: `checks.yml` analyzes and tests every pull request.
+
+### Change something later
+
+Ask the skill (`/add-cicd add a prod flavor`, `/add-cicd turn on the audit`), or
+edit `.github/cicd.json` yourself and run `config.py check`.
+
+### Other stacks
+
+For Node, Python, Go and others the skill has no ready-made files. It reads the
+project's own commands (`package.json` scripts and so on) and writes a checks
+workflow from them, then asks where and how the project is deployed (which
+server or service, which branch to which environment, approvals, migrations,
+health check, rollback) and writes the deployment from your answers. The guide
+it follows is `skills/add-cicd/references/other-stacks.md`.
+
 ## Install
 
 Requirements: Python 3.9+, Git, and Claude Code or Codex.
@@ -30,7 +167,8 @@ python3 install.py --user                # Claude Code: ~/.claude/skills/
 python3 install.py --user --tool codex   # Codex: ~/.agents/skills/
 ```
 
-Then open a new session in the project, not in this repository. To install into
+Then open a new session in the project, not in this repository, and follow
+[Using it](#using-it). To install into
 one project only, shared through its own repository:
 
 ```sh
