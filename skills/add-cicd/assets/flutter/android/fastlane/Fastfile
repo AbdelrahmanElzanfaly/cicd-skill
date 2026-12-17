@@ -1,0 +1,82 @@
+default_platform(:android)
+
+# Testers' tracks only: the public one is never published to from here.
+TRACKS = %w[internal alpha beta].freeze
+
+# Google Play's answers, as its API words them: while the app has never had
+# an app bundle, and while its setup in Play Console is not finished.
+NO_BUNDLE_YET = /package not found/i
+DRAFT_APP = /only releases with status draft may be created on draft app/i
+
+def env!(name)
+  value = ENV[name].to_s.strip
+  UI.user_error!("Missing #{name} env var") if value.empty?
+  value
+end
+
+def file!(name)
+  path = env!(name)
+  UI.user_error!("#{path} does not exist") unless File.exist?(path)
+  path
+end
+
+def track
+  name = env!("PLAY_TRACK")
+  UI.user_error!("'#{name}' is not a testers' track (#{TRACKS.join(', ')})") unless TRACKS.include?(name)
+  name
+end
+
+platform :android do
+  desc "Writes the highest build number on the flavor's Google Play track (0 for none) to OUTPUT_FILE"
+  lane :latest_build_number do
+    codes =
+      begin
+        google_play_track_version_codes(
+          track: track,
+          json_key: file!("PLAY_CREDENTIALS_FILE")
+        )
+      rescue StandardError => e
+        raise unless e.message.match?(NO_BUNDLE_YET)
+
+        UI.important("Google Play has no app bundle of this app yet")
+        []
+      end
+    number = codes.max || 0
+    UI.message("Latest build on Google Play: #{number}")
+    File.write(env!("OUTPUT_FILE"), number.to_s)
+  end
+
+  desc "Releases AAB_PATH on the flavor's Google Play track, with the notes in METADATA_PATH, and writes the release's status (completed or draft) to OUTPUT_FILE"
+  lane :publish do
+    status = "completed"
+    begin
+      upload(status: status)
+    rescue StandardError => e
+      if e.message.match?(NO_BUNDLE_YET)
+        UI.user_error!("Google Play wants the first app bundle by hand: take android-aab from this run and upload it in Play Console (docs/publishing.md, Google Play)")
+      end
+      raise unless e.message.match?(DRAFT_APP)
+
+      # The testers get a draft only once someone rolls it out in Play Console.
+      UI.important("The app's setup in Play Console is not finished: releasing as a draft")
+      status = "draft"
+      upload(status: status)
+    end
+    File.write(env!("OUTPUT_FILE"), status)
+  end
+
+  private_lane :upload do |options|
+    upload_to_play_store(
+      track: track,
+      release_status: options[:status],
+      aab: file!("AAB_PATH"),
+      json_key: file!("PLAY_CREDENTIALS_FILE"),
+      metadata_path: file!("METADATA_PATH"),
+      # Only the release notes: the store listing is kept in Play Console.
+      skip_upload_apk: true,
+      skip_upload_metadata: true,
+      skip_upload_images: true,
+      skip_upload_screenshots: true
+    )
+  end
+end

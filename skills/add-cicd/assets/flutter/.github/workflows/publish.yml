@@ -1,0 +1,928 @@
+name: Publish
+
+# Tests one flavor of the app, builds it and gives it to testers: iOS on
+# TestFlight, to the flavor's internal group, and Android on Google Play, on the
+# flavor's testing track. It never releases to the public.
+#
+# What differs from one project to the next is in .github/cicd.json. A platform
+# whose secrets are not set yet is skipped with a warning, so the other one can
+# go first.
+#
+# Start it by moving publish/<flavor> to a commit:
+#   ./scripts/publish.sh <flavor>
+# or with "Run workflow" on the Actions tab (only once this file is on the
+# default branch). Secrets and one-time setup: docs/publishing.md.
+
+on:
+  push:
+    branches:
+      - publish/*
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: Flavor to publish, as .github/cicd.json names it
+        type: string
+        required: true
+
+# A newer run of the same flavor replaces the older one.
+concurrency:
+  group: publish-${{ inputs.flavor && format('publish/{0}', inputs.flavor) || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      flavor: ${{ steps.config.outputs.flavor }}
+      app_name: ${{ steps.config.outputs.app_name }}
+      java_version: ${{ steps.config.outputs.java_version }}
+      audit: ${{ steps.config.outputs.audit }}
+      ios: ${{ steps.keys.outputs.ios }}
+      android: ${{ steps.keys.outputs.android }}
+      ios_id: ${{ steps.config.outputs.ios_id }}
+      android_id: ${{ steps.config.outputs.android_id }}
+      testflight_group: ${{ steps.config.outputs.testflight_group }}
+      testflight_url: ${{ steps.config.outputs.testflight_url }}
+      play_track: ${{ steps.config.outputs.play_track }}
+      play_url: ${{ steps.config.outputs.play_url }}
+      aab: ${{ steps.config.outputs.aab }}
+      pubspec_version: ${{ steps.version.outputs.pubspec_version }}
+      pubspec_build: ${{ steps.version.outputs.pubspec_build }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the flavor in .github/cicd.json
+        id: config
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_FLAVOR: ${{ inputs.flavor }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/config.py outputs "${INPUT_FLAVOR:-${REF_NAME#publish/}}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_line="$(grep -E '^version:' pubspec.yaml)" \
+            || { echo "::error::pubspec.yaml has no version."; exit 1; }
+          {
+            echo "pubspec_version=$(sed -E 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/' <<< "$version_line")"
+            echo "pubspec_build=$(sed -nE 's/^version:[^+]*\+([0-9]+).*/\1/p' <<< "$version_line" | grep . || echo 0)"
+          } >> "$GITHUB_OUTPUT"
+
+      # Before any paid macOS minutes. Only whether a secret is set is read
+      # here, never its value.
+      - name: Check the keys
+        id: keys
+        shell: bash
+        env:
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          IOS: ${{ steps.config.outputs.ios }}
+          ANDROID: ${{ steps.config.outputs.android }}
+          HAS_ASC_KEY_ID: ${{ secrets.ASC_KEY_ID != '' }}
+          HAS_ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID != '' }}
+          HAS_ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 != '' }}
+          HAS_IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 != '' }}
+          HAS_IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD != '' }}
+          HAS_ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          HAS_PLAY_STORE_CREDENTIALS: ${{ secrets.PLAY_STORE_CREDENTIALS != '' }}
+        run: |
+          set -euo pipefail
+          # ready <platform> <secret>...: whether every secret is set.
+          ready() {
+            local platform="$1" all=true has
+            shift
+            for name in "$@"; do
+              has="HAS_$name"
+              [[ "${!has}" == true ]] && continue
+              all=false
+              echo "::warning::$platform skipped: the secret $name is not set. Run ./scripts/setup_secrets.sh (docs/publishing.md)." >&2
+            done
+            echo "$all"
+          }
+          if [[ "$IOS" == true ]]; then
+            IOS="$(ready iOS ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64 IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD)"
+          fi
+          if [[ "$ANDROID" == true ]]; then
+            ANDROID="$(ready Android ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD PLAY_STORE_CREDENTIALS)"
+          fi
+          if [[ "$IOS" != true && "$ANDROID" != true ]]; then
+            echo "::error::Neither platform has its secrets, so there is nothing to publish."
+            exit 1
+          fi
+          { echo "ios=$IOS"; echo "android=$ANDROID"; } | tee -a "$GITHUB_OUTPUT"
+          echo "### Publishing $APP_NAME (iOS: $IOS, Android: $ANDROID)" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Analyze & test
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      failed_tests: ${{ steps.failed.outputs.list }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          secret-files: ${{ secrets.CI_FILES_BASE64 }}
+
+      - name: Analyze & test
+        id: tests
+        run: scripts/ci/check.sh
+
+      - name: Collect failed tests
+        id: failed
+        if: failure() && steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "list<<FAILED_TESTS_EOF"
+            grep -E '\[E\][[:space:]]*$' test-output.txt \
+              | sed -E 's/^[0-9:]+ [^:]*: //; s/[[:space:]]*\[E\][[:space:]]*$//' \
+              | sort -u | head -20
+            echo "FAILED_TESTS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: test-output.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The audits have a read-only token, and no secret reaches the tool itself.
+  source-audit:
+    name: Security audit (source)
+    needs: setup
+    if: needs.setup.outputs.audit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          prepare: "false"
+
+      - name: Audit
+        run: scripts/ci/audit.sh source
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-source
+          path: build/aegis/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # A job after one that was skipped is skipped too unless its condition names a
+  # status function, so every job from here on names the results it waits for.
+  prepare:
+    name: Store checks & version
+    needs: [setup, test, source-audit]
+    if: >-
+      !cancelled() && needs.test.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.source-audit.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby
+        if: needs.setup.outputs.ios == 'true'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      # Checks the TestFlight group and picks a version App Store Connect accepts.
+      - name: App Store Connect checks
+        if: needs.setup.outputs.ios == 'true'
+        working-directory: ios
+        env:
+          FLAVOR: ${{ needs.setup.outputs.flavor }}
+          PUBSPEC_VERSION: ${{ needs.setup.outputs.pubspec_version }}
+          OUTPUT_FILE: ${{ runner.temp }}/version
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: bundle exec fastlane ios preflight
+
+      - name: Version
+        id: version
+        shell: bash
+        env:
+          PUBSPEC_VERSION: ${{ needs.setup.outputs.pubspec_version }}
+        run: |
+          set -euo pipefail
+          version="$PUBSPEC_VERSION"
+          if [[ -f "$RUNNER_TEMP/version" ]]; then version="$(cat "$RUNNER_TEMP/version")"; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version" >> "$GITHUB_STEP_SUMMARY"
+
+  ios:
+    name: iOS → TestFlight
+    needs: [setup, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.setup.outputs.ios == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    # One upload to an app at a time keeps its build numbers unique and
+    # increasing, also when flavors share the app.
+    concurrency:
+      group: store-testflight-${{ needs.setup.outputs.ios_id }}
+      cancel-in-progress: false
+    outputs:
+      build_number: ${{ steps.build.outputs.number }}
+    env:
+      FLAVOR: ${{ needs.setup.outputs.flavor }}
+      BUNDLE_ID: ${{ needs.setup.outputs.ios_id }}
+      BUILD_NAME: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # release notes read the published tags
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      - name: Latest build number on TestFlight
+        working-directory: ios
+        env:
+          OUTPUT_FILE: ${{ runner.temp }}/testflight_build
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: bundle exec fastlane ios latest_build_number
+
+      # Taken while this job holds the TestFlight lock, so no other run can use it.
+      - name: Next build number
+        id: build
+        shell: bash
+        env:
+          PUBSPEC_BUILD: ${{ needs.setup.outputs.pubspec_build }}
+        run: |
+          set -euo pipefail
+          testflight="$(cat "$RUNNER_TEMP/testflight_build")"
+          number=$(( (testflight > PUBSPEC_BUILD ? testflight : PUBSPEC_BUILD) + 1 ))
+          echo "pubspec=$PUBSPEC_BUILD testflight=$testflight -> $number"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release_notes.py \
+            --flavor "$FLAVOR" --platform ios \
+            --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
+            --out release-notes | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-ios
+          path: release-notes/
+          retention-days: 30
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          secret-files: ${{ secrets.CI_FILES_BASE64 }}
+
+      - name: Write the distribution certificate
+        shell: bash
+        env:
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+
+      - name: Sign, build & upload to TestFlight
+        working-directory: ios
+        env:
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+          IOS_DIST_CERT_PATH: ${{ runner.temp }}/dist.p12
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: bundle exec fastlane ios beta
+
+      - name: Keep the IPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # An obfuscated build's stack traces can be read only with these files
+      # (flutter symbolize), and a later build cannot make them again.
+      - name: Keep the debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-symbols
+          path: build/symbols/ios/
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/dist.p12"
+
+  ipa-audit:
+    name: Security audit (IPA)
+    needs: [setup, ios]
+    if: ${{ !cancelled() && needs.ios.result == 'success' && needs.setup.outputs.audit == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          prepare: "false"
+
+      - name: Download the IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-ipa
+          path: build/ios/ipa
+
+      - name: Audit
+        shell: bash
+        run: scripts/ci/audit.sh ipa "$(find build/ios/ipa -name '*.ipa' | head -1)"
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-ipa
+          path: build/aegis/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Waiting for Apple's processing on Linux costs a tenth of a macOS runner.
+  testflight-notes:
+    name: TestFlight notes & group
+    needs: [setup, prepare, ios, ipa-audit]
+    if: >-
+      !cancelled() && needs.ios.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.ipa-audit.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: write # the published tag
+    env:
+      FLAVOR: ${{ needs.setup.outputs.flavor }}
+      BUNDLE_ID: ${{ needs.setup.outputs.ios_id }}
+      BUILD_NAME: ${{ needs.prepare.outputs.version }}
+      BUILD_NUMBER: ${{ needs.ios.outputs.build_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes-ios
+          path: release-notes
+
+      - name: Set "What to Test" and the group
+        working-directory: ios
+        env:
+          CHANGELOG_FILE: ${{ github.workspace }}/release-notes/notes_ios.txt
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: bundle exec fastlane ios testflight_notes
+
+      # The next iOS notes start from here.
+      - name: Tag the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/push_tag.sh "published/$FLAVOR/ios/$BUILD_NAME+$BUILD_NUMBER"
+
+  android:
+    name: Android build
+    needs: [setup, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.setup.outputs.android == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      build_number: ${{ steps.build.outputs.number }}
+    env:
+      FLAVOR: ${{ needs.setup.outputs.flavor }}
+      ANDROID_ID: ${{ needs.setup.outputs.android_id }}
+      PLAY_TRACK: ${{ needs.setup.outputs.play_track }}
+      AAB: ${{ needs.setup.outputs.aab }}
+      BUILD_NAME: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # release notes read the published tags
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.setup.outputs.java_version }}
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: android
+
+      - name: Write the Google Play service account
+        shell: bash
+        env:
+          PLAY_STORE_CREDENTIALS: ${{ secrets.PLAY_STORE_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$PLAY_STORE_CREDENTIALS" > "$RUNNER_TEMP/play.json"
+
+      - name: Latest build number on Google Play
+        working-directory: android
+        env:
+          PLAY_CREDENTIALS_FILE: ${{ runner.temp }}/play.json
+          OUTPUT_FILE: ${{ runner.temp }}/play_build
+        run: bundle exec fastlane android latest_build_number
+
+      - name: Next build number
+        id: build
+        shell: bash
+        env:
+          PUBSPEC_BUILD: ${{ needs.setup.outputs.pubspec_build }}
+        run: |
+          set -euo pipefail
+          published="$(cat "$RUNNER_TEMP/play_build")"
+          number=$(( (published > PUBSPEC_BUILD ? published : PUBSPEC_BUILD) + 1 ))
+          echo "pubspec=$PUBSPEC_BUILD google_play=$published -> $number"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release_notes.py \
+            --flavor "$FLAVOR" --platform android \
+            --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
+            --out release-notes | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-android
+          path: release-notes/
+          retention-days: 30
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          secret-files: ${{ secrets.CI_FILES_BASE64 }}
+
+      - name: Write the upload key
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          # A backslash is an escape in a properties file.
+          {
+            echo "storeFile=$RUNNER_TEMP/upload.jks"
+            echo "storePassword=${ANDROID_KEYSTORE_PASSWORD//\\/\\\\}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS//\\/\\\\}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD//\\/\\\\}"
+          } > android/key.properties
+
+      # A project's own gradle.properties often lets Gradle use as much memory
+      # as the whole runner has, and the runner is then shut down in the middle
+      # of the build. This file wins over it.
+      - name: Keep Gradle within the runner's memory
+        run: |
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/gradle.properties" <<'PROPERTIES'
+          org.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError
+          org.gradle.workers.max=2
+          kotlin.compiler.execution.strategy=in-process
+          PROPERTIES
+
+      - name: Sign & build the app bundle
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+        run: |
+          set -euo pipefail
+          lines="$(python3 scripts/ci/config.py build-args "$FLAVOR")"
+          arguments=()
+          while IFS= read -r line; do
+            if [[ -n "$line" ]]; then arguments+=("$line"); fi
+          done <<< "$lines"
+          if [[ "$(python3 -c 'import json; print(json.load(open(".github/cicd.json")).get("obfuscate", False))')" == True ]]; then
+            arguments+=(--obfuscate --split-debug-info build/symbols/android)
+          fi
+          flutter build appbundle --release ${arguments[@]+"${arguments[@]}"} \
+            --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER"
+
+      # Google Play takes a bundle signed by the upload key alone. Checked here,
+      # a bundle signed by any other key stops the run before the upload.
+      - name: Check the signer
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: scripts/ci/check_signer.sh "$AAB" "$RUNNER_TEMP/upload.jks"
+
+      - name: Lay out the app bundle
+        run: |
+          mkdir -p aab
+          cp "$AAB" aab/app-release.aab
+
+      - name: Keep the app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aab
+          path: aab/app-release.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep the debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-symbols
+          path: build/symbols/android/
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/play.json" android/key.properties
+
+  aab-audit:
+    name: Security audit (app bundle)
+    needs: [setup, android]
+    if: ${{ !cancelled() && needs.android.result == 'success' && needs.setup.outputs.audit == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          prepare: "false"
+
+      - name: Download the app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: android-aab
+          path: aab
+
+      - name: Audit
+        run: scripts/ci/audit.sh aab aab/app-release.aab
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-aab
+          path: build/aegis/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  android-publish:
+    name: Android → Google Play
+    needs: [setup, prepare, android, aab-audit]
+    if: >-
+      !cancelled() && needs.android.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.aab-audit.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One upload to an app at a time.
+    concurrency:
+      group: store-google-play-${{ needs.setup.outputs.android_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # the published tag
+    outputs:
+      status: ${{ steps.upload.outputs.status }}
+    env:
+      FLAVOR: ${{ needs.setup.outputs.flavor }}
+      ANDROID_ID: ${{ needs.setup.outputs.android_id }}
+      PLAY_TRACK: ${{ needs.setup.outputs.play_track }}
+      PLAY_URL: ${{ needs.setup.outputs.play_url }}
+      BUILD_NAME: ${{ needs.prepare.outputs.version }}
+      BUILD_NUMBER: ${{ needs.android.outputs.build_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: android
+
+      - name: Download the app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: android-aab
+          path: aab
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes-android
+          path: release-notes
+
+      - name: Write the Google Play service account
+        shell: bash
+        env:
+          PLAY_STORE_CREDENTIALS: ${{ secrets.PLAY_STORE_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$PLAY_STORE_CREDENTIALS" > "$RUNNER_TEMP/play.json"
+
+      # fastlane reads the notes of every build from this folder.
+      - name: Lay out the release notes
+        run: |
+          mkdir -p play/en-US/changelogs
+          cp release-notes/notes_android.txt play/en-US/changelogs/default.txt
+
+      - name: Upload to Google Play
+        id: upload
+        shell: bash
+        working-directory: android
+        env:
+          PLAY_CREDENTIALS_FILE: ${{ runner.temp }}/play.json
+          AAB_PATH: ${{ github.workspace }}/aab/app-release.aab
+          METADATA_PATH: ${{ github.workspace }}/play
+          OUTPUT_FILE: ${{ runner.temp }}/play_status
+        run: |
+          set -euo pipefail
+          bundle exec fastlane android publish
+          status="$(cat "$OUTPUT_FILE")"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == "draft" ]]; then
+            echo "::warning::Android $BUILD_NAME ($BUILD_NUMBER) is a draft on Google Play: the app's setup there is not finished. Roll it out in Play Console: $PLAY_URL"
+          fi
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/play.json"
+
+      # The next Android notes start from here.
+      - name: Tag the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/push_tag.sh "published/$FLAVOR/android/$BUILD_NAME+$BUILD_NUMBER"
+
+  finalize:
+    name: Release & notify
+    needs: [setup, prepare, ios, testflight-notes, android, android-publish]
+    # Once one platform is published; a failure of the other also sends the
+    # failure e-mail.
+    if: >-
+      !cancelled() &&
+      (needs.testflight-notes.result == 'success' || needs.android-publish.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the GitHub Release
+    env:
+      FLAVOR: ${{ needs.setup.outputs.flavor }}
+      APP_NAME: ${{ needs.setup.outputs.app_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      IOS_BUILD: ${{ needs.ios.outputs.build_number }}
+      IOS_PUBLISHED: ${{ needs.testflight-notes.result == 'success' }}
+      TESTFLIGHT: ${{ needs.setup.outputs.testflight_group }}, ${{ needs.setup.outputs.testflight_url }}
+      ANDROID_BUILD: ${{ needs.android.outputs.build_number }}
+      ANDROID_PUBLISHED: ${{ needs.android-publish.result == 'success' }}
+      ANDROID_STATUS: ${{ needs.android-publish.outputs.status }}
+      GOOGLE_PLAY: ${{ needs.setup.outputs.play_track }}, ${{ needs.setup.outputs.play_url }}
+      RELEASE_TAG: release/${{ needs.setup.outputs.flavor }}/${{ needs.prepare.outputs.version }}/run-${{ github.run_number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RELEASES_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag
+      NOTIFY_SUCCESS_TO: ${{ secrets.NOTIFY_SUCCESS_TO }}
+      SMTP_READY: ${{ secrets.SMTP_USERNAME != '' && secrets.SMTP_PASSWORD != '' }}
+    steps:
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-notes-*
+          path: release-notes
+
+      - name: Write notes & e-mail
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          builds=()
+          : > notes.md
+          : > email.txt
+          if [[ "$IOS_PUBLISHED" == true ]]; then
+            builds+=("iOS $IOS_BUILD")
+            cat release-notes/release-notes-ios/notes.md >> notes.md
+            echo "TestFlight: $TESTFLIGHT" >> email.txt
+          fi
+          if [[ "$ANDROID_PUBLISHED" == true ]]; then
+            builds+=("Android $ANDROID_BUILD")
+            { echo; cat release-notes/release-notes-android/notes.md; } >> notes.md
+            echo "Google Play: $GOOGLE_PLAY" >> email.txt
+            if [[ "$ANDROID_STATUS" == "draft" ]]; then
+              echo "The Android build is a draft there: the testers get it once it is rolled out." >> email.txt
+            fi
+          fi
+          title="$APP_NAME $VERSION (${builds[0]}${builds[1]:+, ${builds[1]}})"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          {
+            echo "$title was published for testers."
+            echo
+            cat email.txt
+            echo "GitHub Release: $RELEASES_URL/$RELEASE_TAG"
+            echo "Run: $RUN_URL"
+            echo
+            cat notes.md
+          } > message.txt
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ steps.notes.outputs.title }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --title "$TITLE" --notes-file notes.md
+          fi
+
+      - name: E-mail not configured
+        if: env.NOTIFY_SUCCESS_TO != '' && env.SMTP_READY != 'true'
+        run: echo "::warning::SMTP_USERNAME / SMTP_PASSWORD are not set (docs/publishing.md), so no e-mail was sent."
+
+      - name: Send success e-mail
+        if: env.NOTIFY_SUCCESS_TO != '' && env.SMTP_READY == 'true'
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          secure: ${{ secrets.SMTP_PORT == '465' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: ${{ needs.setup.outputs.app_name }} CI <${{ secrets.SMTP_USERNAME }}>
+          to: ${{ secrets.NOTIFY_SUCCESS_TO }}
+          subject: "✅ ${{ steps.notes.outputs.title }} published"
+          body: file://message.txt
+
+  notify-failure:
+    name: Notify failure
+    needs: [setup, test, source-audit, prepare, ios, ipa-audit, testflight-notes, android, aab-audit, android-publish, finalize]
+    # A job that times out ends as "cancelled", so check for that too. A run
+    # cancelled on purpose (newer push or the Cancel button) stays silent.
+    if: >-
+      !cancelled() &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NOTIFY_FAILURE_TO: ${{ secrets.NOTIFY_FAILURE_TO }}
+      SMTP_READY: ${{ secrets.SMTP_USERNAME != '' && secrets.SMTP_PASSWORD != '' }}
+    steps:
+      - name: Write e-mail
+        shell: bash
+        env:
+          APP: ${{ needs.setup.outputs.app_name || github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILED_TESTS: ${{ needs.test.outputs.failed_tests }}
+          RESULTS: |
+            setup:             ${{ needs.setup.result }}
+            analyze & test:    ${{ needs.test.result }}
+            security (source): ${{ needs.source-audit.result }}
+            store checks:      ${{ needs.prepare.result }}
+            ios:               ${{ needs.ios.result }}
+            security (IPA):    ${{ needs.ipa-audit.result }}
+            testflight notes:  ${{ needs.testflight-notes.result }}
+            android:           ${{ needs.android.result }}
+            security (AAB):    ${{ needs.aab-audit.result }}
+            google play:       ${{ needs.android-publish.result }}
+            release & e-mail:  ${{ needs.finalize.result }}
+        run: |
+          {
+            echo "Publishing $APP failed."
+            echo
+            echo "Branch: $REF_NAME"
+            echo "Commit: $GITHUB_SHA"
+            echo "Run: $RUN_URL"
+            echo
+            echo "Jobs (cancelled = timed out or replaced by another run):"
+            echo "$RESULTS"
+            if [[ -n "$FAILED_TESTS" ]]; then
+              echo "Failed tests:"
+              echo "$FAILED_TESTS"
+            fi
+          } > message.txt
+          cat message.txt
+
+      - name: E-mail not configured
+        if: env.NOTIFY_FAILURE_TO != '' && env.SMTP_READY != 'true'
+        run: echo "::warning::SMTP_USERNAME / SMTP_PASSWORD are not set (docs/publishing.md), so no e-mail was sent."
+
+      - name: Send failure e-mail
+        if: env.NOTIFY_FAILURE_TO != '' && env.SMTP_READY == 'true'
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          secure: ${{ secrets.SMTP_PORT == '465' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: CI <${{ secrets.SMTP_USERNAME }}>
+          to: ${{ secrets.NOTIFY_FAILURE_TO }}
+          subject: "❌ Publish failed: ${{ needs.setup.outputs.app_name || github.repository }}"
+          body: file://message.txt

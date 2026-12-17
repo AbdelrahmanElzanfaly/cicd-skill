@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add CI/CD"
+  short_description: "Add CI/CD to any repository, asking only what it needs"
+  default_prompt: "Use $add-cicd to add CI/CD to this repository."

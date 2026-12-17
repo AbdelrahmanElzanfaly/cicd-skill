@@ -1,0 +1,35 @@
+name: Checks
+
+# Analyzes and tests every pull request. It publishes nothing and signs
+# nothing. What it runs: scripts/ci/check.sh, with .github/cicd.json.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Analyze & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the app
+        uses: ./.github/actions/setup-app
+        with:
+          packages-token: ${{ secrets.PACKAGES_TOKEN }}
+          secret-files: ${{ secrets.CI_FILES_BASE64 }}
+
+      - name: Analyze & test
+        run: scripts/ci/check.sh

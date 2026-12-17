@@ -1,0 +1,2 @@
+# The workflow passes the flavor's bundle id, from .github/cicd.json.
+app_identifier(ENV["BUNDLE_ID"]) if ENV["BUNDLE_ID"]

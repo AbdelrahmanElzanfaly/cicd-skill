@@ -1,0 +1,74 @@
+name: Set up the app
+description: Flutter at the project's version, the files git does not hold, the packages and the generated code.
+
+inputs:
+  packages-token:
+    description: A GitHub token that reads the private repositories pubspec.yaml names (PACKAGES_TOKEN).
+    default: ""
+  secret-files:
+    description: The files in secret_files of .github/cicd.json, as scripts/setup_secrets.sh packs them (CI_FILES_BASE64).
+    default: ""
+  prepare:
+    description: Whether to unpack those files and run the prepare commands; an audit needs neither.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Read .github/cicd.json
+      id: config
+      shell: bash
+      run: python3 scripts/ci/config.py outputs >> "$GITHUB_OUTPUT"
+
+    - name: Set up Flutter
+      uses: subosito/flutter-action@v2
+      with:
+        flutter-version: ${{ steps.config.outputs.flutter_version }}
+        channel: stable
+        cache: true
+
+    - name: Unpack the files git does not hold
+      if: inputs.prepare == 'true'
+      shell: bash
+      env:
+        SECRET_FILES: ${{ inputs.secret-files }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$SECRET_FILES" ]]; then
+          printf '%s' "$SECRET_FILES" | base64 --decode | tar -xzf -
+        fi
+        missing=false
+        while read -r path; do
+          [[ -z "$path" || -e "$path" ]] && continue
+          echo "::error::$path is not here. Set the secret CI_FILES_BASE64: ./scripts/setup_secrets.sh files"
+          missing=true
+        done <<< "$(python3 scripts/ci/config.py secret-files)"
+        [[ "$missing" == false ]]
+
+    # The token is given to this step alone and written nowhere.
+    - name: Flutter pub get
+      shell: bash
+      env:
+        PACKAGES_TOKEN: ${{ inputs.packages-token }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$PACKAGES_TOKEN" ]]; then
+          key="url.https://x-access-token:$PACKAGES_TOKEN@github.com/.insteadOf"
+          export GIT_CONFIG_COUNT=3
+          export GIT_CONFIG_KEY_0="$key" GIT_CONFIG_VALUE_0="https://github.com/"
+          export GIT_CONFIG_KEY_1="$key" GIT_CONFIG_VALUE_1="git@github.com:"
+          export GIT_CONFIG_KEY_2="$key" GIT_CONFIG_VALUE_2="ssh://git@github.com/"
+        fi
+        flutter pub get
+
+    - name: Prepare
+      if: inputs.prepare == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        commands="$(python3 scripts/ci/config.py prepare)"
+        while read -r command; do
+          [[ -n "$command" ]] || continue
+          echo "\$ $command"
+          bash -euo pipefail -c "$command" < /dev/null
+        done <<< "$commands"

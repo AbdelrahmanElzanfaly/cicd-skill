@@ -1,0 +1,30 @@
+// Signs the release with the upload key named in android/key.properties, which
+// git ignores: scripts/setup_secrets.sh writes it on a developer's machine and
+// the Publish workflow on its runner. Without it the release keeps the signing
+// the build file gives it, and the workflow refuses a bundle the upload key did
+// not sign.
+def keyFile = rootProject.file("key.properties")
+def key = new Properties()
+if (keyFile.exists()) {
+    keyFile.withInputStream { key.load(it) }
+}
+
+if (key.getProperty("storeFile")) {
+    android {
+        signingConfigs {
+            upload {
+                storeFile rootProject.file(key.getProperty("storeFile"))
+                storePassword key.getProperty("storePassword")
+                keyAlias key.getProperty("keyAlias")
+                keyPassword key.getProperty("keyPassword")
+            }
+        }
+        buildTypes {
+            release {
+                signingConfig signingConfigs.upload
+            }
+        }
+    }
+} else {
+    logger.warn("android/key.properties names no upload key: this release is not for Google Play.")
+}

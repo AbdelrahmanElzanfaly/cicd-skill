@@ -1,0 +1,2 @@
+# The workflow passes the flavor's application id, from .github/cicd.json.
+package_name(ENV["ANDROID_ID"]) if ENV["ANDROID_ID"]

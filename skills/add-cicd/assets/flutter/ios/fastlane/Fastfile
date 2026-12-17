@@ -1,0 +1,405 @@
+require "fileutils"
+require "json"
+require "plist"
+require "xcodeproj"
+
+default_platform(:ios)
+
+REPO_ROOT = File.expand_path("../..", __dir__)
+XCODEPROJ = File.join(REPO_ROOT, "ios", "Runner.xcodeproj")
+KEYCHAIN = "fastlane_tmp_keychain"
+
+# What this project publishes: the file the workflow reads too.
+CONFIG = JSON.parse(File.read(File.join(REPO_ROOT, ".github", "cicd.json"))).freeze
+
+# Where an obfuscated build leaves the symbols that turn its stack traces back
+# into class and function names. The workflow keeps this folder for each build.
+SYMBOLS_DIR = File.join("build", "symbols", "ios")
+
+def env!(name)
+  value = ENV[name].to_s.strip
+  UI.user_error!("Missing #{name} env var") if value.empty?
+  value
+end
+
+def published_flavor
+  name = env!("FLAVOR")
+  CONFIG.fetch("flavors").fetch(name) { UI.user_error!("No flavor '#{name}' in .github/cicd.json") }
+end
+
+# The flavor's app on App Store Connect.
+def store_bundle_id
+  published_flavor.fetch("ios").fetch("bundle_id")
+end
+
+def testflight_group
+  published_flavor.fetch("ios").fetch("testflight_group")
+end
+
+# The Xcode build configuration the flavor is built with: Flutter's own names,
+# Release, and Release-<flavor> when the project has native flavors.
+def xcode_configuration
+  native = published_flavor["native_flavor"]
+  native ? "Release-#{native}" : "Release"
+end
+
+def asc_api_key
+  app_store_connect_api_key(
+    key_id: env!("ASC_KEY_ID"),
+    issuer_id: env!("ASC_ISSUER_ID"),
+    key_content: env!("ASC_KEY_P8_BASE64"),
+    is_key_content_base64: true
+  )
+end
+
+# Team id stored inside a provisioning profile.
+def profile_team_id(profile_path)
+  xml = sh("security", "cms", "-D", "-i", profile_path, log: false)
+  Plist.parse_xml(xml)["TeamIdentifier"].first
+end
+
+def runner_target(project)
+  project.targets.find { |t| t.name == "Runner" } || UI.user_error!("ios/Runner.xcodeproj has no target Runner")
+end
+
+def runner_configuration(project)
+  runner_target(project).build_configurations.find { |c| c.name == xcode_configuration } ||
+    UI.user_error!("Runner has no build configuration #{xcode_configuration}")
+end
+
+# A build setting of Runner, with the variables in it replaced.
+def runner_setting(project, name)
+  config = runner_configuration(project)
+  (config.resolve_build_setting(name, runner_target(project)) || config.build_settings[name]).to_s
+end
+
+# The entitlements Runner is signed with, as the project names their file.
+def runner_entitlements
+  path = runner_setting(Xcodeproj::Project.open(XCODEPROJ), "CODE_SIGN_ENTITLEMENTS")
+  return {} if path.empty?
+
+  file = File.join(REPO_ROOT, "ios", path.sub("$(SRCROOT)/", ""))
+  UI.user_error!("#{path}, Runner's entitlements, is not in ios/") unless File.exist?(file)
+  Plist.parse_xml(file) || {}
+end
+
+# The entitlements a provisioning profile grants.
+def profile_entitlements(profile_path)
+  xml = sh("security", "cms", "-D", "-i", profile_path, log: false)
+  Plist.parse_xml(xml)["Entitlements"] || {}
+end
+
+# What Runner asks for that the profile does not grant: a capability turned on
+# for the App ID after the profile was made, which Apple does not always mark
+# invalid, so sigh would keep downloading the old profile.
+def missing_entitlements(profile_path)
+  runner_entitlements.keys - profile_entitlements(profile_path).keys
+end
+
+# App ID capabilities behind the entitlements Runner may ask for. Only those
+# that need nothing more than turning on are here.
+ENTITLEMENT_CAPABILITIES = {
+  "com.apple.developer.nfc.readersession.formats" => "NFC_TAG_READING",
+  "aps-environment" => "PUSH_NOTIFICATIONS",
+  "com.apple.developer.devicecheck.appattest-environment" => "APP_ATTEST",
+  "com.apple.developer.associated-domains" => "ASSOCIATED_DOMAINS"
+}.freeze
+
+# Capabilities the App Store Connect API refuses to turn on: they are turned
+# on in Certificates, Identifiers & Profiles. A remade profile may grant them
+# anyway, so the lane goes on and stops only if it still does not.
+PORTAL_ONLY_CAPABILITIES = %w[APP_ATTEST].freeze
+
+# Turns on, for the App ID, the capabilities behind the entitlements in
+# missing that it does not have yet.
+def enable_capabilities(api_key, missing)
+  unknown = missing - ENTITLEMENT_CAPABILITIES.keys
+  unless unknown.empty?
+    UI.user_error!(
+      "Turn on the capability for #{unknown.join(', ')} on App ID " \
+      "#{store_bundle_id} in Certificates, Identifiers & Profiles"
+    )
+  end
+
+  Spaceship::ConnectAPI.token ||= Spaceship::ConnectAPI::Token.from(hash: api_key)
+  app_id = Spaceship::ConnectAPI::BundleId.find(store_bundle_id)
+  UI.user_error!("App ID #{store_bundle_id} not found") unless app_id
+  enabled = app_id.get_capabilities
+  missing.map { |key| ENTITLEMENT_CAPABILITIES[key] }.uniq.each do |type|
+    if enabled.any? { |capability| capability.is_type?(type) }
+      UI.message("App ID #{store_bundle_id} already has #{type}")
+    elsif PORTAL_ONLY_CAPABILITIES.include?(type)
+      UI.important("#{type} cannot be turned on through the App Store Connect API; remaking the profile anyway")
+    else
+      UI.important("Turning on #{type} for App ID #{store_bundle_id}")
+      app_id.create_capability(type)
+    end
+  end
+end
+
+# Downloads the App Store profile (or, with force, deletes and makes it
+# again) and returns what Runner asks for that it does not grant.
+def fetch_app_store_profile(api_key, force:)
+  get_provisioning_profile(
+    api_key: api_key,
+    app_identifier: store_bundle_id,
+    output_path: File.join(REPO_ROOT, "build", "ios", "profiles"),
+    force: force
+  )
+  missing_entitlements(lane_context[SharedValues::SIGH_PROFILE_PATH])
+end
+
+# Downloads the App Store profile, granting everything Runner asks for. When
+# it lacks something, the App ID gets the capability turned on and sigh makes
+# the profile again under the same name, from the App ID as it is now.
+def app_store_profile(api_key)
+  missing = fetch_app_store_profile(api_key, force: false)
+  return if missing.empty?
+
+  UI.important("Profile '#{lane_context[SharedValues::SIGH_NAME]}' does not grant #{missing.join(', ')}")
+  enable_capabilities(api_key, missing)
+  missing = fetch_app_store_profile(api_key, force: true)
+  return if missing.empty?
+
+  portal_only = missing.select { |key| PORTAL_ONLY_CAPABILITIES.include?(ENTITLEMENT_CAPABILITIES[key]) }
+  unless portal_only.empty?
+    UI.user_error!(
+      "The profile made again does not grant #{portal_only.join(', ')}: turn on " \
+      "#{portal_only.map { |key| ENTITLEMENT_CAPABILITIES[key] }.join(', ')} for App ID " \
+      "#{store_bundle_id} in Certificates, Identifiers & Profiles, then run again"
+    )
+  end
+  UI.user_error!(
+    "The profile made again still does not grant #{missing.join(', ')}, " \
+    "though App ID #{store_bundle_id} has the capability turned on"
+  )
+end
+
+# App Store versions in these states still accept new builds. Submitted and
+# in-review versions count as closed too: Apple closes a version once it is
+# approved, which can happen while a run waits for the TestFlight lock.
+OPEN_VERSION_STATES = %w[
+  PREPARE_FOR_SUBMISSION DEVELOPER_REJECTED REJECTED METADATA_REJECTED INVALID_BINARY
+].freeze
+
+def connect_api_app(api_key)
+  Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from(hash: api_key)
+  app = Spaceship::ConnectAPI::App.find(store_bundle_id)
+  UI.user_error!("App #{store_bundle_id} not found on App Store Connect") unless app
+  app
+end
+
+def release_version(text)
+  UI.user_error!("'#{text}' is not a valid x.y.z version") unless text.to_s.match?(/\A\d+(\.\d+){0,2}\z/)
+  Gem::Version.new(text)
+end
+
+# The pubspec version, or the next patch after the newest App Store version that
+# no longer accepts builds, whichever is higher. TestFlight rejects builds whose
+# version is not above an approved one.
+def upload_version(app, pubspec_version)
+  wanted = release_version(pubspec_version)
+  closed = app.get_app_store_versions(filter: { platform: "IOS" }, includes: nil).reject do |v|
+    OPEN_VERSION_STATES.include?(v.app_version_state || v.app_store_state)
+  end
+  newest = closed.map { |v| release_version(v.version_string) }.max
+  return wanted.to_s if newest.nil? || wanted > newest
+
+  parts = newest.segments.first(3)
+  parts += [0] * (3 - parts.length)
+  parts[2] += 1
+  next_version = parts.join(".")
+  UI.important("pubspec version #{wanted} is not above App Store version #{newest}; uploading as #{next_version}")
+  next_version
+end
+
+# The flavor's group must be internal with automatic distribution off, and no
+# other internal group may receive every build: the pipeline gives a build to
+# its group only after it has passed, and flavors can share one app.
+def check_testflight_groups(app, group_name)
+  groups = app.get_beta_groups
+  group = groups.find { |g| g.name == group_name }
+  UI.user_error!("TestFlight group '#{group_name}' not found. Create it under TestFlight > Internal Testing.") unless group
+  UI.user_error!("TestFlight group '#{group_name}' must be an internal group") unless group.is_internal_group
+
+  automatic = groups.select { |g| g.is_internal_group && g.has_access_to_all_builds }.map(&:name)
+  return if automatic.empty?
+
+  UI.user_error!("Turn off automatic distribution for these internal TestFlight groups: #{automatic.join(', ')}. " \
+                 "Otherwise they receive every build, checked or not.")
+end
+
+# Write "What to Test" in English and in every other language the build has.
+# pilot's distribute_only only updates languages that already exist, and a new
+# build has none, so it silently set nothing.
+def set_what_to_test(build, notes)
+  notes = notes.strip
+  localizations = build.get_beta_build_localizations
+  localizations.each do |localization|
+    Spaceship::ConnectAPI.patch_beta_build_localizations(localization_id: localization.id, attributes: { whatsNew: notes })
+  end
+  unless localizations.any? { |l| l.locale == "en-US" }
+    Spaceship::ConnectAPI.post_beta_build_localizations(build_id: build.id, attributes: { locale: "en-US", whatsNew: notes })
+  end
+
+  saved = build.get_beta_build_localizations.map(&:whats_new).compact
+  UI.user_error!("'What to Test' was not saved on the build") unless saved.include?(notes)
+  UI.success("Set 'What to Test' (#{notes.length} characters)")
+end
+
+# The profile is made for the identifier in .github/cicd.json, so the project
+# must build that one.
+def check_identifier(project)
+  held = runner_setting(project, "PRODUCT_BUNDLE_IDENTIFIER")
+  return if held == store_bundle_id
+
+  UI.user_error!("#{xcode_configuration} builds #{held}, but .github/cicd.json publishes #{store_bundle_id}")
+end
+
+# An extension is signed with a profile of its own, which this lane does not
+# make: say so before a long build rather than after it.
+def check_extensions(project)
+  extensions = project.native_targets.select { |t| t.product_type.to_s.include?("app-extension") }.map(&:name)
+  return if extensions.empty?
+
+  UI.user_error!("This lane signs Runner alone, and the app has extensions: #{extensions.join(', ')}. See docs/publishing.md.")
+end
+
+# Switch only the Runner target's configuration to manual signing.
+# The change lives in the CI checkout and is never committed.
+def use_manual_signing(team_id:, profile_name:)
+  project = Xcodeproj::Project.open(XCODEPROJ)
+  check_identifier(project)
+  check_extensions(project)
+
+  settings = runner_configuration(project).build_settings
+  project_team = settings["DEVELOPMENT_TEAM"].to_s
+  if !project_team.empty? && project_team != team_id
+    UI.important("Xcode project uses team #{project_team}, profile is from #{team_id}. Using #{team_id}.")
+  end
+
+  settings["CODE_SIGN_STYLE"] = "Manual"
+  settings["DEVELOPMENT_TEAM"] = team_id
+  settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+  settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "Apple Distribution"
+  settings["PROVISIONING_PROFILE_SPECIFIER"] = profile_name
+  project.save
+end
+
+platform :ios do
+  desc "Check App Store Connect before building and write the version to upload to OUTPUT_FILE"
+  lane :preflight do
+    app = connect_api_app(asc_api_key)
+    check_testflight_groups(app, testflight_group)
+    File.write(env!("OUTPUT_FILE"), upload_version(app, env!("PUBSPEC_VERSION")))
+  end
+
+  desc "Write the highest build number to build on (latest upload, and latest of version BUILD_NAME) to OUTPUT_FILE"
+  lane :latest_build_number do
+    api_key = asc_api_key
+    # The latest upload of any version, and of the version being uploaded:
+    # Apple requires increasing numbers within a version, so a manual upload
+    # with a low number cannot pull the next number below an existing one.
+    latest = latest_testflight_build_number(api_key: api_key, app_identifier: store_bundle_id, initial_build_number: 0)
+    in_version = latest_testflight_build_number(
+      api_key: api_key, app_identifier: store_bundle_id, version: env!("BUILD_NAME"), initial_build_number: 0
+    )
+    File.write(env!("OUTPUT_FILE"), [latest.to_i, in_version.to_i].max.to_s)
+  end
+
+  desc "Sign, build and upload one flavor to TestFlight"
+  lane :beta do
+    api_key = asc_api_key
+
+    setup_ci
+    import_certificate(
+      certificate_path: env!("IOS_DIST_CERT_PATH"),
+      certificate_password: env!("IOS_DIST_CERT_PASSWORD"),
+      keychain_name: KEYCHAIN,
+      keychain_password: ""
+    )
+
+    app_store_profile(api_key)
+    profile_name = lane_context[SharedValues::SIGH_NAME]
+    team_id = profile_team_id(lane_context[SharedValues::SIGH_PROFILE_PATH])
+
+    use_manual_signing(team_id: team_id, profile_name: profile_name)
+
+    export_options = File.join(REPO_ROOT, "build", "ios", "ExportOptions.plist")
+    FileUtils.mkdir_p(File.dirname(export_options))
+    File.write(export_options, {
+      "method" => "app-store-connect",
+      "teamID" => team_id,
+      "signingStyle" => "manual",
+      "signingCertificate" => "Apple Distribution",
+      "provisioningProfiles" => { store_bundle_id => profile_name },
+      "uploadSymbols" => true,
+      "manageAppVersionAndBuildNumber" => false
+    }.to_plist)
+
+    arguments = []
+    arguments += ["--flavor", published_flavor["native_flavor"]] if published_flavor["native_flavor"]
+    arguments += published_flavor.fetch("build_args", [])
+    # Class, function and file names leave the binary.
+    arguments += ["--obfuscate", "--split-debug-info", SYMBOLS_DIR] if CONFIG["obfuscate"]
+
+    # Outside fastlane's bundle, so Flutter's own tooling runs as it does locally.
+    Bundler.with_unbundled_env do
+      Dir.chdir(REPO_ROOT) do
+        sh(
+          "flutter", "build", "ipa", "--release", *arguments,
+          "--build-name", env!("BUILD_NAME"),
+          "--build-number", env!("BUILD_NUMBER"),
+          "--export-options-plist", export_options
+        )
+      end
+    end
+
+    ipa = Dir[File.join(REPO_ROOT, "build", "ios", "ipa", "*.ipa")].first
+    UI.user_error!("No .ipa found in build/ios/ipa") unless ipa
+
+    # Processing takes a while; the release notes are added later by
+    # testflight_notes on a cheaper Linux runner.
+    upload_to_testflight(
+      api_key: api_key,
+      ipa: ipa,
+      app_platform: "ios",
+      skip_waiting_for_build_processing: true,
+      skip_submission: true
+    )
+  end
+
+  desc "Wait for processing, set 'What to Test' and hand the build to the flavor's TestFlight group"
+  lane :testflight_notes do
+    api_key = asc_api_key
+    group_name = testflight_group
+    version = env!("BUILD_NAME")
+    number = env!("BUILD_NUMBER")
+
+    # pilot's distribute_only does not wait: the build can take minutes to show up.
+    app = connect_api_app(api_key)
+    check_testflight_groups(app, group_name)
+    group = app.get_beta_groups.find { |g| g.name == group_name }
+
+    build = nil
+    deadline = Time.now + 3600
+    loop do
+      build = Spaceship::ConnectAPI::Build.all(
+        app_id: app.id, version: version, build_number: number,
+        platform: Spaceship::ConnectAPI::Platform::IOS
+      ).first
+      state = build&.processing_state
+      UI.message("Build #{version} (#{number}): #{state || 'not visible yet'}")
+      break if state == "VALID"
+      UI.user_error!("Apple rejected the build: #{state}") if %w[FAILED INVALID].include?(state)
+      UI.user_error!("Timed out waiting for the build to finish processing") if Time.now > deadline
+      sleep(60)
+    end
+
+    set_what_to_test(build, File.read(env!("CHANGELOG_FILE")))
+
+    # Only this flavor's testers get the build.
+    build.add_beta_groups(beta_groups: [group])
+    UI.success("Build #{version} (#{number}) is available to the '#{group_name}' group")
+  end
+end
